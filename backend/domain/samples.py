@@ -25,6 +25,10 @@ def populate(conn, run_id):
     run = search_run(conn, run_id, lock=True)
     if run["state"] != "queued":
         raise DomainError(409, "窗口已经生成")
+    # The label selection sorts the whole window; give the transaction enough
+    # work memory to keep the DISTINCT ON sort in memory for 31-day / 200k
+    # exposure windows.  SET LOCAL is rolled back at transaction end.
+    conn.execute("SET LOCAL work_mem = '32MB'")
     inserted = conn.execute(
         """WITH chosen AS (
              SELECT DISTINCT ON (e.search_id,e.point_code)

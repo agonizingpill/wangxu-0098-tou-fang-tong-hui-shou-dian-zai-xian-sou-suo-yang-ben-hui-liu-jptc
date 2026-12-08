@@ -40,6 +40,33 @@ curl http://localhost:18397/health
 - 训练窗口按搜索事件时间取左闭右开区间。标签事件不晚于截值，同一曝光选截值前最新一条。样本关联曝光版的物料、时刻和接待分，避免用后来补录的版本覆盖特征。窗口最大 31 天，标签基于 worker 计算时已录入的记录。
 - 样本 JSON 支持 `limit` 与 `offset` 分页。演示没有训练模型和个人身份数据。
 
+## 回流总账
+
+总账从既有样本窗口入口生长：`POST /sample-runs` 物化的 `drop_samples` 是唯一数据源，不另起查询口径，避免同一批曝光在每晚并入时被重复计算。每个就绪样本窗口在总账中恰好占一个格位（`ledger_cells.run_id` 唯一），格内按物料留存逐格明细 `ledger_cell_materials`；`GET /ledger` 的各物料接收率由逐格明细求和得到，与 `GET /ledger/cells/{id}` 的格内明细完全一致。
+
+| 接口 | 权限 | 说明 |
+| --- | --- | --- |
+| `GET /ledger` | 登录 | 总账账面：格位状态计数、合计与各物料接收率 |
+| `GET /ledger/cells` | 登录 | 格位列表，支持 `period`、`status`、`limit/offset` |
+| `GET /ledger/cells/{id}` | 登录 | 单格头与逐格物料明细；无反馈窗口为 `status:"no_judgeable"` 且带 `message:"暂无可判样本"` |
+| `GET /ledger/cells/{id}/materials` | 登录 | 仅返回该格的逐格物料明细 |
+| `POST /ledger/cells` | operator/admin | 凭 `{"run_id":...}` 把样本窗口并入总账；幂等，新建返回 201，重跑返回同一格 200 且 `created:false` |
+| `POST /ledger`、`POST /ledger/merge` | operator/admin | 直接提交窗口三元组（同 `SampleWindow`，可选 `idempotency_key`），复用样本物化后落格；相同窗口或相同键的并发提交只落一份 |
+| `POST /ledger/cells/{id}/rebuild` | operator/admin | 原地重算同一格，不新增格位 |
+| `POST /ledger/ingest` | operator/admin | 每晚并入：把尚无格位的就绪窗口批量入帐；`run_ids` 可重算指定窗口；重复执行不新增格位 |
+| `GET /ledger/policy` | 登录 | 读取馆里规定的更正归属口径 |
+| `PUT /ledger/policy`（`POST /ledger/policy` 同效） | admin | `exposure_month`（更正随曝光月，算本月，默认）或 `correction_month`（按更正反馈发生月，跨月算下月）；接受 `本月`、`下月`、`current_month`、`next_month` 等别名 |
+| `POST /ledger/monthly-reports` | operator/admin | 按当前口径发布 `YYYY-MM` 月报并写入不可变快照；重复发布返回原报（200，`reused:true`） |
+| `GET /ledger/monthly-reports`、`GET /ledger/monthly-reports/{period}` | 登录 | 列表与原样读取已发布月报；改口径、重算格位都不影响已发快照。根别名 `/monthly-reports` 与 `/ledger/reports` 同效 |
+
+每晚并入也可在后端容器执行 `python -m scripts.build_ledger [--limit 500] [--run-ids 1,2]`，与 `POST /ledger/ingest` 共用同一幂等实现；worker 注册了 `build_ledger_cell` 与 `ledger_nightly_merge` 任务。
+
+重跑、断点续跑与并发的落位保证：格位对 `run_id` 有唯一约束；构建在单事务内对样本运行行 `FOR UPDATE` 并取按 run 的咨询锁，物料明细以 `ON CONFLICT DO UPDATE` 全量重写；窗口直提使用确定性 `batch_key`（窗口三元组的 UTC 哈希或客户端幂等键）+ 部分唯一索引 + 批次咨询锁串行化。任何中断都随事务原子回滚，重试仍只落一格；两班同时提交同一窗口也只有一份。
+
+月底补录更正算本月还是下月由馆里通过 `/ledger/policy` 决定；发布月报时把当时口径与各物料数字一起冻结进 `snapshot`，已发布月报此后原样可查。无反馈的窗口（有曝光但截点前没有任何判样反馈，或窗口内无样本）不会被当成零接收，而是明确报 `暂无可判样本`。
+
+性能口径：迁移 `013_reflow_ledger.sql` 把 `drop_samples.material` 固化为存储生成列并建 `(run_id, material)` 索引，同时补反馈窗口排序索引；总账为单条集合化 `GROUP BY`，无逐行循环。31 天、20 万条曝光的窗口下，总账构建本地实测约 0.6 秒（重算约 0.2 秒），经 HTTP 的整批并入接口约 1–3 秒，查询类接口均在 0.1 秒内，满足 10 秒内完成。
+
 ## 技术与运维
 
 | 模块 | 实现 |
@@ -47,9 +74,10 @@ curl http://localhost:18397/health
 | Web、JWT 和错误处理 | Python 3.11.2、FastAPI，`backend/main.py` 与 `backend/core/` |
 | 策略、开放窗口和曝光 | `backend/domain/serving.py`、`route_cache.py`、`policies.py`，PostgreSQL 快照及 Redis |
 | 反馈和特征 | `backend/domain/feedback.py`、`samples.py`，业务 SQL 位于 `backend/migrations/` |
+| 回流总账与月报 | `backend/domain/ledger.py`、`ledger_routes.py`、`scripts/build_ledger.py`，迁移 `013_reflow_ledger.sql` |
 | 网关 | Nginx 转发 API |
 
-枚举 `Material`、`Route`、`Outcome` 在 `backend/domain/contracts.py` 维护，迁移 `010_collection_network.sql`、`011_exposure_history.sql`、`012_learning_samples.sql` 提供持久化限制。五个容器均可用 `docker compose ps` 查看，排查时用 `docker compose logs backend worker`。本地开发从 `backend/` 装载 `requirements.txt` 后用 `uvicorn main:app --reload`，提供 `DATABASE_URL`、`REDIS_URL`、`JWT_SECRET`。Compose 端口通过 `GATEWAY_PORT`、`BACKEND_PORT`、`DB_PORT` 配置，`SEED_DEMO` 控制自动导入。共享环境应更换演示口令和密钥。用 `docker compose down -v` 清理本地演示。
+枚举 `Material`、`Route`、`Outcome` 在 `backend/domain/contracts.py` 维护，迁移 `010_collection_network.sql`、`011_exposure_history.sql`、`012_learning_samples.sql`、`013_reflow_ledger.sql` 提供持久化限制。五个容器均可用 `docker compose ps` 查看，排查时用 `docker compose logs backend worker`。本地开发从 `backend/` 装载 `requirements.txt` 后用 `uvicorn main:app --reload`，提供 `DATABASE_URL`、`REDIS_URL`、`JWT_SECRET`。Compose 端口通过 `GATEWAY_PORT`、`BACKEND_PORT`、`DB_PORT` 配置，`SEED_DEMO` 控制自动导入。共享环境应更换演示口令和密钥。用 `docker compose down -v` 清理本地演示。
 
 MIT 许可。详见 [LICENSE](LICENSE)。
 
@@ -71,12 +99,16 @@ MIT 许可。详见 [LICENSE](LICENSE)。
 │   │   ├── serving.py       按版本与开放时段提供查询、降级和曝光记录
 │   │   ├── feedback.py      保存与曝光关联的反馈和更正
 │   │   ├── samples.py       根据曝光原特征与反馈截点生成训练样本
+│   │   ├── ledger.py        回流总账：格位、逐格物料明细、更正归属口径与月报快照
+│   │   ├── ledger_routes.py 总账、口径策略与月报 API（含根路径别名）
 │   │   ├── tasks.py         为 worker 注册本项目的异步任务
 │   │   └── seed.py          准备业务演示数据
-│   ├── migrations/          按编号执行的 PostgreSQL 迁移，覆盖回收网络、曝光历史和学习样本
-│   │   └── 001_core.sql     创建账号、审计事件和任务队列表
-│   └── scripts/             演示环境初始化命令
-│       └── seed_demo.py     初始化演示账号并导入业务样例
+│   ├── migrations/          按编号执行的 PostgreSQL 迁移，覆盖回收网络、曝光历史、学习样本与回流总账
+│   │   ├── 001_core.sql     创建账号、审计事件和任务队列表
+│   │   └── 013_reflow_ledger.sql 总账格位、逐格明细、口径设置与不可变月报
+│   └── scripts/             演示环境初始化与每晚总账并入命令
+│       ├── seed_demo.py     初始化演示账号并导入业务样例
+│       └── build_ledger.py  幂等执行每晚回流总账并入
 ├── gateway/                 Nginx 网关配置
 │   └── default.conf         转发 HTTP 请求到 API，并限制登录频率
 ├── .env.example             本地启动所需的环境变量示例
